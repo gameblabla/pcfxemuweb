@@ -45,7 +45,7 @@ const DEFAULT_CONFIG = {
   keys: { ...DEFAULT_KEYS },
   keysP2: { ...DEFAULT_KEYS_P2 },
   touchGamepad: { opacity: 0.72 },
-  video: { aspect: '4:3', interlace: 'edi', chromaFilter: true, smoothUpscale: false, scanlines: false, showFps: true },
+  video: { aspect: '4:3', interlace: 'edi', chromaFilter: false, smoothUpscale: false, scanlines: false, showFps: true },
   videoDefaultsRev: 2,
   audio: { adpcmBuggyMode: 'auto', adpcmSuppressClicks: true, cdSpeed: 2, seekAudioDelay: true },
   biosPatches: { shortIntro: false, english: false, autoLaunch: false },
@@ -183,7 +183,7 @@ function loadConfig() {
           // saved before that carry the old default, not a user choice.
           aspect: (saved.videoDefaultsRev ?? 0) >= 2 && ['native', '4:3', 'stretch'].includes(saved.video?.aspect) ? saved.video.aspect : DEFAULT_CONFIG.video.aspect,
           interlace: Object.hasOwn(INTERLACE_MODES, saved.video?.interlace) ? saved.video.interlace : DEFAULT_CONFIG.video.interlace,
-          chromaFilter: saved.video?.chromaFilter !== false,
+          chromaFilter: saved.video?.chromaFilter === true,
           smoothUpscale: !!saved.video?.smoothUpscale,
           scanlines: !!saved.video?.scanlines,
           showFps: saved.video?.showFps !== false,
@@ -286,7 +286,7 @@ function applyWasmCoreOptions() {
   wasm.pcfx_wasm_set_seek_audio_delay?.(config.audio?.seekAudioDelay === false ? 0 : 1);
   wasm.pcfx_wasm_set_adpcm_compat?.(adpcmBuggyModeValue(), config.audio?.adpcmSuppressClicks === false ? 0 : 1);
   wasm.pcfx_wasm_set_interlace_mode?.(INTERLACE_MODES[config.video?.interlace] ?? INTERLACE_MODES.edi);
-  wasm.pcfx_wasm_set_chroma_filter?.(config.video?.chromaFilter === false ? 0 : 1);
+  wasm.pcfx_wasm_set_chroma_filter?.(config.video?.chromaFilter === true ? 1 : 0);
 }
 function biosKindForSystem(system) { return system === 'pcfxga' ? 2 : 1; }
 function displaySystemName(system) { return system === 'pcfxga' ? 'PC-FXGA' : system === 'auto' ? 'Auto' : 'PC-FX'; }
@@ -311,7 +311,7 @@ function applyConfigToControls() {
   els.aspectMode.value = config.video.aspect;
   if (els.interlaceMode) els.interlaceMode.value = config.video.interlace;
   els.smoothUpscale.checked = config.video.smoothUpscale;
-  if (els.chromaFilter) els.chromaFilter.checked = config.video.chromaFilter !== false;
+  if (els.chromaFilter) els.chromaFilter.checked = config.video.chromaFilter === true;
   els.scanlines.checked = config.video.scanlines;
   els.showFps.checked = config.video.showFps;
   if (els.controllerType) els.controllerType.value = config.controllerType === 'mouse' ? 'mouse' : 'gamepad';
@@ -551,18 +551,48 @@ async function expandZipArchive(file) {
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+// LZH/LHA archives (PC-FXGA GMAKER programs such as Maze2D.lzh) are decoded by
+// the wasm core (shell/emu/pcfx_lzh.c); entries come back like expandZipArchive's.
+async function expandLzhArchive(file) {
+  if (!wasm || typeof wasm.pcfx_wasm_lzh_expand !== 'function') throw new Error('this wasm core cannot read LZH archives');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const ptr = wasm.pcfx_wasm_malloc(bytes.byteLength || 1);
+  if (!ptr) throw new Error('wasm allocation failed for the LZH archive');
+  wasmU8().set(bytes, ptr);
+  const count = wasm.pcfx_wasm_lzh_expand(ptr, bytes.byteLength);
+  const cstr = (p) => { const m = wasmU8(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); };
+  if (!count) throw new Error(`LZH: ${cstr(wasm.pcfx_wasm_lzh_error()) || 'archive could not be read'}`);
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < count; i++) {
+    const fullName = cstr(wasm.pcfx_wasm_lzh_name(i)).replace(/\\/g, '/');
+    if (!fullName || fullName.endsWith('/') || fullName.split('/').includes('..')) continue;
+    const name = baseName(fullName);
+    if (!name || name.startsWith('.')) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) throw new Error(`LZH archive contains duplicate media basename: ${name}`);
+    seen.add(key);
+    const p = wasm.pcfx_wasm_lzh_data(i), n = wasm.pcfx_wasm_lzh_size(i);
+    const data = wasmU8().slice(p, p + n);
+    out.push({ name, size: data.byteLength, bytes: data });
+  }
+  if (!out.length) throw new Error('LZH archive contains no usable files');
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
 async function expandSelectedMedia(fileList) {
   const files = [...fileList];
-  if (files.length !== 1) throw new Error('Select exactly one file: a .chd, a PC-FXGA .ex/.exe, or a .zip archive containing sidecars');
+  if (files.length !== 1) throw new Error('Select exactly one file: a .chd, a PC-FXGA .ex/.exe, or a .zip/.lzh archive containing sidecars');
   const file = files[0];
   const name = String(file.name || '').toLowerCase();
   if (name.endsWith('.chd')) return [file];
   if (name.endsWith('.ex') || name.endsWith('.exe')) return [file];
   if (name.endsWith('.zip')) return expandZipArchive(file);
+  if (name.endsWith('.lzh') || name.endsWith('.lha')) return expandLzhArchive(file);
   if (name.endsWith('.cue') || name.endsWith('.bin') || name.endsWith('.iso') || name.endsWith('.toc') || name.endsWith('.m3u')) {
     throw new Error('Browser loading accepts one file only; package cue/bin or other sidecar sets into a .zip archive, or use .chd');
   }
-  throw new Error('Unsupported browser media. Use .chd, .ex/.exe, or .zip with sidecars inside.');
+  throw new Error('Unsupported browser media. Use .chd, .ex/.exe, or .zip/.lzh with sidecars inside.');
 }
 
 const HOST_FILE_THRESHOLD = 8 * 1024 * 1024;
@@ -1566,7 +1596,7 @@ function applyRuntimeOptions() {
   config.video.aspect = els.aspectMode.value;
   config.video.interlace = Object.hasOwn(INTERLACE_MODES, els.interlaceMode?.value) ? els.interlaceMode.value : 'edi';
   config.video.smoothUpscale = els.smoothUpscale.checked;
-  config.video.chromaFilter = els.chromaFilter ? els.chromaFilter.checked : true;
+  config.video.chromaFilter = els.chromaFilter ? els.chromaFilter.checked : false;
   config.video.scanlines = els.scanlines.checked;
   config.video.showFps = els.showFps.checked;
   config.controllerType = els.controllerType?.value === 'mouse' ? 'mouse' : 'gamepad';
