@@ -76,11 +76,20 @@
       </section>
 
       <section class="panel-section">
+        <h2>Game patches</h2>
+        <p class="hint">Small fixes for specific games. A patch is written into console RAM only when the disc header matches; the emulated hardware is not changed. Reset the game after switching one.</p>
+        <div id="gamePatchList"></div>
+        <dl class="runtime-grid">
+          <dt>Loaded game</dt><dd id="gamePatchLoaded">no patched game</dd>
+        </dl>
+      </section>
+
+      <section class="panel-section">
         <h2>Load game / disc</h2>
-        <p class="hint">Browser loading accepts one file: a CHD, a PC-FXGA .EX/.EXE homebrew program, or a ZIP archive containing cue/bin sidecars. PC-FXGA mode rejects audio-only CD media.</p>
+        <p class="hint">Browser loading accepts one file: a CHD, a PC-FXGA .EX/.EXE homebrew program, or a ZIP/LZH archive containing cue/bin sidecars or PC-FXGA program data. PC-FXGA mode rejects audio-only CD media.</p>
         <label class="file-button wide">
           Load new game / reset machine
-          <input id="mediaFiles" type="file" accept=".chd,.ex,.exe,.zip,application/zip,application/x-zip-compressed,application/octet-stream">
+          <input id="mediaFiles" type="file" accept=".chd,.ex,.exe,.zip,.lzh,.lha,application/zip,application/x-zip-compressed,application/octet-stream">
         </label>
         <label class="file-button wide">
           Swap disc without reset
@@ -91,13 +100,24 @@
 
       <section class="panel-section">
         <h2>Video</h2>
-        <label>Aspect
+        <label class="select-row">Aspect
           <select id="aspectMode">
-            <option value="native">Native pixels</option>
             <option value="4:3">4:3 display</option>
+            <option value="native">Native pixels</option>
             <option value="stretch">Stretch to frame</option>
           </select>
         </label>
+        <label class="select-row">480i deinterlacer
+          <select id="interlaceMode">
+            <option value="edi">Motion-adaptive edge-directed (field-matched)</option>
+            <option value="pair">Pair-locked weave</option>
+            <option value="adaptive">Motion-adaptive, bob in motion (field-matched)</option>
+            <option value="bob">Bob (latest field)</option>
+            <option value="weave">Weave (both fields)</option>
+            <option value="raw">Raw fields (alternate black lines)</option>
+          </select>
+        </label>
+        <label class="check-row" title="The PC-FX outputs only composite and S-Video: its encoder smears single dots of colour. Off shows the raw digital colour."><input id="chromaFilter" type="checkbox"> Console chroma bandwidth (as a real PC-FX)</label>
         <label class="check-row"><input id="smoothUpscale" type="checkbox"> Browser bilinear final upscale</label>
         <label class="check-row"><input id="scanlines" type="checkbox"> CSS scanline overlay</label>
         <label class="check-row"><input id="showFps" type="checkbox"> Show visual FPS counter</label>
@@ -105,7 +125,7 @@
 
       <section class="panel-section">
         <h2>Audio / CD-ROM</h2>
-        <label>ADPCM buggy encoder codec
+        <label class="select-row">ADPCM buggy encoder codec
           <select id="adpcmBuggyMode">
             <option value="auto">Auto: Miraculum only</option>
             <option value="off">Off</option>
@@ -113,7 +133,8 @@
           </select>
         </label>
         <label class="check-row"><input id="adpcmSuppressClicks" type="checkbox"> Suppress ADPCM channel-reset clicks</label>
-        <label>CD-ROM emulator speed
+        <label class="check-row"><input id="seekAudioDelay" type="checkbox"> Emulate PC-FX SEEK status and audio start delay</label>
+        <label class="select-row">CD-ROM emulator speed
           <select id="cdSpeed">
             <option value="1">1x</option>
             <option value="2">2x</option>
@@ -126,7 +147,7 @@
 
       <section class="panel-section">
         <h2>Controls</h2>
-        <label>Controller type
+        <label class="select-row">Controller type
           <select id="controllerType">
             <option value="gamepad">Gamepad</option>
             <option value="mouse">Mouse</option>
@@ -148,7 +169,7 @@
           <button id="pauseToggle">Pause</button>
           <button id="resetButton">Reset shell</button>
         </div>
-        <label>Slot
+        <label class="select-row">Slot
           <select id="stateSlot"></select>
         </label>
         <div class="row">

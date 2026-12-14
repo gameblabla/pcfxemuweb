@@ -37,14 +37,19 @@ const MEDIA_TEXT = {
   5: 'audio CD', 6: 'M3U', 7: 'TOC'
 };
 
+// 480i presentation modes; values are PCFXInterlaceMode (sdl3/pcfx_interlace.h).
+const INTERLACE_MODES = { weave: 0, bob: 1, raw: 2, adaptive: 3, pair: 4, edi: 5 };
+
 const DEFAULT_CONFIG = {
   systemMode: 'auto',
   keys: { ...DEFAULT_KEYS },
   keysP2: { ...DEFAULT_KEYS_P2 },
   touchGamepad: { opacity: 0.72 },
-  video: { aspect: 'native', smoothUpscale: false, scanlines: false, showFps: true },
-  audio: { adpcmBuggyMode: 'auto', adpcmSuppressClicks: true, cdSpeed: 2 },
+  video: { aspect: '4:3', interlace: 'edi', chromaFilter: false, smoothUpscale: false, scanlines: false, showFps: true },
+  videoDefaultsRev: 2,
+  audio: { adpcmBuggyMode: 'auto', adpcmSuppressClicks: true, cdSpeed: 2, seekAudioDelay: true },
   biosPatches: { shortIntro: false, english: false, autoLaunch: false },
+  gamePatchesOff: [],
   enable3D: true,
   controllerType: 'gamepad',
   stateSlot: 0,
@@ -90,6 +95,8 @@ const els = {
   runtimeResolution: document.getElementById('runtimeResolution'),
   runtimeFrame: document.getElementById('runtimeFrame'),
   runtimeMedia: document.getElementById('runtimeMedia'),
+  gamePatchList: document.getElementById('gamePatchList'),
+  gamePatchLoaded: document.getElementById('gamePatchLoaded'),
   enable3D: document.getElementById('enable3D'),
   biosPatchShortIntro: document.getElementById('biosPatchShortIntro'),
   biosPatchEnglish: document.getElementById('biosPatchEnglish'),
@@ -97,8 +104,11 @@ const els = {
   adpcmBuggyMode: document.getElementById('adpcmBuggyMode'),
   adpcmSuppressClicks: document.getElementById('adpcmSuppressClicks'),
   cdSpeed: document.getElementById('cdSpeed'),
+  seekAudioDelay: document.getElementById('seekAudioDelay'),
   aspectMode: document.getElementById('aspectMode'),
+  interlaceMode: document.getElementById('interlaceMode'),
   smoothUpscale: document.getElementById('smoothUpscale'),
+  chromaFilter: document.getElementById('chromaFilter'),
   scanlines: document.getElementById('scanlines'),
   showFps: document.getElementById('showFps'),
   controllerType: document.getElementById('controllerType'),
@@ -167,11 +177,16 @@ function loadConfig() {
         ...DEFAULT_CONFIG,
         ...saved,
         systemMode: normalizeSystemMode(saved.systemMode),
+        videoDefaultsRev: DEFAULT_CONFIG.videoDefaultsRev,
         keys: { ...DEFAULT_KEYS, ...(saved.keys || {}) },
         keysP2: { ...DEFAULT_KEYS_P2, ...(saved.keysP2 || {}) },
         touchGamepad: { opacity: Math.max(0.2, Math.min(1.0, Number(saved.touchGamepad?.opacity ?? DEFAULT_CONFIG.touchGamepad.opacity))) },
         video: {
-          aspect: ['native', '4:3', 'stretch'].includes(saved.video?.aspect) ? saved.video.aspect : DEFAULT_CONFIG.video.aspect,
+          // videoDefaultsRev 2 moved the default from native pixels to 4:3; configs
+          // saved before that carry the old default, not a user choice.
+          aspect: (saved.videoDefaultsRev ?? 0) >= 2 && ['native', '4:3', 'stretch'].includes(saved.video?.aspect) ? saved.video.aspect : DEFAULT_CONFIG.video.aspect,
+          interlace: Object.hasOwn(INTERLACE_MODES, saved.video?.interlace) ? saved.video.interlace : DEFAULT_CONFIG.video.interlace,
+          chromaFilter: saved.video?.chromaFilter === true,
           smoothUpscale: !!saved.video?.smoothUpscale,
           scanlines: !!saved.video?.scanlines,
           showFps: saved.video?.showFps !== false,
@@ -180,12 +195,14 @@ function loadConfig() {
           adpcmBuggyMode: ['auto', 'off', 'on'].includes(saved.audio?.adpcmBuggyMode) ? saved.audio.adpcmBuggyMode : 'auto',
           adpcmSuppressClicks: saved.audio?.adpcmSuppressClicks !== false,
           cdSpeed: [1, 2, 4, 8, 16].includes(Number(saved.audio?.cdSpeed)) ? Number(saved.audio.cdSpeed) : 2,
+          seekAudioDelay: saved.audio?.seekAudioDelay !== false,
         },
         biosPatches: {
           shortIntro: !!saved.biosPatches?.shortIntro,
           english: !!saved.biosPatches?.english,
           autoLaunch: !!saved.biosPatches?.autoLaunch,
         },
+        gamePatchesOff: Array.isArray(saved.gamePatchesOff) ? saved.gamePatchesOff.filter(id => typeof id === 'string') : [],
         enable3D: saved.enable3D !== false,
         controllerType: saved.controllerType === 'mouse' ? 'mouse' : 'gamepad',
         stateSlot: Number.isInteger(saved.stateSlot) ? saved.stateSlot : 0,
@@ -270,7 +287,11 @@ function applyWasmCoreOptions() {
   if (!wasm) return;
   wasm.pcfx_wasm_set_bios_patches?.(biosPatchFlags());
   wasm.pcfx_wasm_set_cd_speed?.(cdSpeedValue());
+  wasm.pcfx_wasm_set_seek_audio_delay?.(config.audio?.seekAudioDelay === false ? 0 : 1);
   wasm.pcfx_wasm_set_adpcm_compat?.(adpcmBuggyModeValue(), config.audio?.adpcmSuppressClicks === false ? 0 : 1);
+  wasm.pcfx_wasm_set_interlace_mode?.(INTERLACE_MODES[config.video?.interlace] ?? INTERLACE_MODES.edi);
+  wasm.pcfx_wasm_set_chroma_filter?.(config.video?.chromaFilter === true ? 1 : 0);
+  pushGamePatchesToCore();
 }
 function biosKindForSystem(system) { return system === 'pcfxga' ? 2 : 1; }
 function displaySystemName(system) { return system === 'pcfxga' ? 'PC-FXGA' : system === 'auto' ? 'Auto' : 'PC-FX'; }
@@ -291,8 +312,11 @@ function applyConfigToControls() {
   if (els.adpcmBuggyMode) els.adpcmBuggyMode.value = ['auto', 'off', 'on'].includes(config.audio?.adpcmBuggyMode) ? config.audio.adpcmBuggyMode : 'auto';
   if (els.adpcmSuppressClicks) els.adpcmSuppressClicks.checked = config.audio?.adpcmSuppressClicks !== false;
   if (els.cdSpeed) els.cdSpeed.value = String(cdSpeedValue());
+  if (els.seekAudioDelay) els.seekAudioDelay.checked = config.audio?.seekAudioDelay !== false;
   els.aspectMode.value = config.video.aspect;
+  if (els.interlaceMode) els.interlaceMode.value = config.video.interlace;
   els.smoothUpscale.checked = config.video.smoothUpscale;
+  if (els.chromaFilter) els.chromaFilter.checked = config.video.chromaFilter === true;
   els.scanlines.checked = config.video.scanlines;
   els.showFps.checked = config.video.showFps;
   if (els.controllerType) els.controllerType.value = config.controllerType === 'mouse' ? 'mouse' : 'gamepad';
@@ -379,10 +403,87 @@ async function instantiateBackend() {
   wasm.pcfx_wasm_set_3d_enabled(config.enable3D ? 1 : 0);
   wasm.pcfx_wasm_set_browser_smooth(config.video.smoothUpscale ? 1 : 0);
   applyWasmCoreOptions();
+  buildGamePatchList();
   renderOnce();
 }
 
 function wasmU8() { return new Uint8Array(memory.buffer); }
+function wasmCString(ptr) {
+  if (!ptr) return '';
+  const m = wasmU8();
+  let e = ptr;
+  while (m[e]) e++;
+  return new TextDecoder().decode(m.subarray(ptr, e));
+}
+
+// ---- Game patches (shell/emu/pcfx_game_patches.c) ----
+// The list comes from the core; the config keeps the ids switched off, so a
+// patch added later is on by default.
+function pushGamePatchesToCore() {
+  if (!wasm?.pcfx_wasm_set_game_patches_disabled) return;
+  const bytes = new TextEncoder().encode((config.gamePatchesOff || []).join(','));
+  const ptr = wasm.pcfx_wasm_malloc(bytes.byteLength + 1);
+  if (!ptr) return;
+  const m = wasmU8();
+  m.set(bytes, ptr);
+  m[ptr + bytes.byteLength] = 0;
+  wasm.pcfx_wasm_set_game_patches_disabled(ptr);
+}
+function buildGamePatchList() {
+  const list = els.gamePatchList;
+  if (!list) return;
+  list.textContent = '';
+  const count = wasm?.pcfx_wasm_game_patch_count ? wasm.pcfx_wasm_game_patch_count() : 0;
+  if (!count) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = 'This core has no game patches.';
+    list.appendChild(p);
+    return;
+  }
+  for (let i = 0; i < count; i++) {
+    const id = wasmCString(wasm.pcfx_wasm_game_patch_info(i, 0));
+    const box = document.createElement('div');
+    box.className = 'game-patch';
+    const row = document.createElement('label');
+    row.className = 'check-row';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.dataset.patchId = id;
+    input.checked = !(config.gamePatchesOff || []).includes(id);
+    input.addEventListener('change', () => {
+      const off = new Set(config.gamePatchesOff || []);
+      if (input.checked) off.delete(id); else off.add(id);
+      config.gamePatchesOff = [...off];
+      saveConfig();
+      pushGamePatchesToCore();
+    });
+    const text = document.createElement('span');
+    text.textContent = `${wasmCString(wasm.pcfx_wasm_game_patch_info(i, 1))}: ${wasmCString(wasm.pcfx_wasm_game_patch_info(i, 2))}`;
+    const state = document.createElement('span');
+    state.className = 'patch-state';
+    state.dataset.patchIndex = String(i);
+    row.append(input, text, state);
+    const desc = document.createElement('p');
+    desc.className = 'hint';
+    desc.textContent = wasmCString(wasm.pcfx_wasm_game_patch_info(i, 3));
+    box.append(row, desc);
+    list.appendChild(box);
+  }
+}
+let lastGamePatchStatus = '';
+function updateGamePatchStatus() {
+  if (!wasm?.pcfx_wasm_get_game_patches_applied) return;
+  const applied = wasm.pcfx_wasm_get_game_patches_applied() >>> 0;
+  const game = wasmCString(wasm.pcfx_wasm_game_patch_loaded_game());
+  const key = `${applied}|${game}`;
+  if (key === lastGamePatchStatus) return;
+  lastGamePatchStatus = key;
+  if (els.gamePatchLoaded) els.gamePatchLoaded.textContent = game || 'no patched game';
+  els.gamePatchList?.querySelectorAll('.patch-state').forEach(el => {
+    el.textContent = (applied >>> Number(el.dataset.patchIndex)) & 1 ? 'active' : '';
+  });
+}
 
 function wasmErrorString(code) {
   if (code === undefined || code === null) return 'unknown';
@@ -532,18 +633,48 @@ async function expandZipArchive(file) {
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+// LZH/LHA archives (PC-FXGA GMAKER programs such as Maze2D.lzh) are decoded by
+// the wasm core (shell/emu/pcfx_lzh.c); entries come back like expandZipArchive's.
+async function expandLzhArchive(file) {
+  if (!wasm || typeof wasm.pcfx_wasm_lzh_expand !== 'function') throw new Error('this wasm core cannot read LZH archives');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const ptr = wasm.pcfx_wasm_malloc(bytes.byteLength || 1);
+  if (!ptr) throw new Error('wasm allocation failed for the LZH archive');
+  wasmU8().set(bytes, ptr);
+  const count = wasm.pcfx_wasm_lzh_expand(ptr, bytes.byteLength);
+  const cstr = (p) => { const m = wasmU8(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); };
+  if (!count) throw new Error(`LZH: ${cstr(wasm.pcfx_wasm_lzh_error()) || 'archive could not be read'}`);
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < count; i++) {
+    const fullName = cstr(wasm.pcfx_wasm_lzh_name(i)).replace(/\\/g, '/');
+    if (!fullName || fullName.endsWith('/') || fullName.split('/').includes('..')) continue;
+    const name = baseName(fullName);
+    if (!name || name.startsWith('.')) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) throw new Error(`LZH archive contains duplicate media basename: ${name}`);
+    seen.add(key);
+    const p = wasm.pcfx_wasm_lzh_data(i), n = wasm.pcfx_wasm_lzh_size(i);
+    const data = wasmU8().slice(p, p + n);
+    out.push({ name, size: data.byteLength, bytes: data });
+  }
+  if (!out.length) throw new Error('LZH archive contains no usable files');
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
 async function expandSelectedMedia(fileList) {
   const files = [...fileList];
-  if (files.length !== 1) throw new Error('Select exactly one file: a .chd, a PC-FXGA .ex/.exe, or a .zip archive containing sidecars');
+  if (files.length !== 1) throw new Error('Select exactly one file: a .chd, a PC-FXGA .ex/.exe, or a .zip/.lzh archive containing sidecars');
   const file = files[0];
   const name = String(file.name || '').toLowerCase();
   if (name.endsWith('.chd')) return [file];
   if (name.endsWith('.ex') || name.endsWith('.exe')) return [file];
   if (name.endsWith('.zip')) return expandZipArchive(file);
+  if (name.endsWith('.lzh') || name.endsWith('.lha')) return expandLzhArchive(file);
   if (name.endsWith('.cue') || name.endsWith('.bin') || name.endsWith('.iso') || name.endsWith('.toc') || name.endsWith('.m3u')) {
     throw new Error('Browser loading accepts one file only; package cue/bin or other sidecar sets into a .zip archive, or use .chd');
   }
-  throw new Error('Unsupported browser media. Use .chd, .ex/.exe, or .zip with sidecars inside.');
+  throw new Error('Unsupported browser media. Use .chd, .ex/.exe, or .zip/.lzh with sidecars inside.');
 }
 
 const HOST_FILE_THRESHOLD = 8 * 1024 * 1024;
@@ -1156,10 +1287,14 @@ function applyVideoLayout(w, h) {
   let cssH = frameH;
 
   if (config.video.aspect === 'native') {
-    const maxScale = Math.min(frameW / Math.max(1, w), frameH / Math.max(1, h));
+    // Native pixels are console dots: a 480i picture's lines are half height,
+    // and the 1024-clock mixed surface carries four samples per 256-mode dot.
+    const dotW = w >= 768 ? w / 4 : w;
+    const lineH = h > 300 ? h / 2 : h;
+    const maxScale = Math.min(frameW / Math.max(1, dotW), frameH / Math.max(1, lineH));
     const scale = maxScale >= 1 ? Math.max(1, Math.floor(maxScale)) : maxScale;
-    cssW = Math.max(1, Math.floor(w * scale));
-    cssH = Math.max(1, Math.floor(h * scale));
+    cssW = Math.max(1, Math.floor(dotW * scale));
+    cssH = Math.max(1, Math.floor(lineH * scale));
   } else if (config.video.aspect === '4:3') {
     [cssW, cssH] = fitInside(frameW, frameH, 4 / 3);
   } else {
@@ -1236,6 +1371,7 @@ function renderOnce() {
   els.runtimeResolution.textContent = `${w}x${h}`;
   els.runtimeFrame.textContent = String(frame);
   els.runtimeMedia.textContent = media === 0 && status >= 3 ? 'BIOS / no CD' : (MEDIA_TEXT[media] || String(media));
+  updateGamePatchStatus();
   if (els.dropHint) els.dropHint.classList.add('hidden');
 }
 
@@ -1538,9 +1674,12 @@ function applyRuntimeOptions() {
     adpcmBuggyMode: ['auto', 'off', 'on'].includes(els.adpcmBuggyMode?.value) ? els.adpcmBuggyMode.value : 'auto',
     adpcmSuppressClicks: els.adpcmSuppressClicks?.checked !== false,
     cdSpeed: [1, 2, 4, 8, 16].includes(Number(els.cdSpeed?.value)) ? Number(els.cdSpeed.value) : 2,
+    seekAudioDelay: els.seekAudioDelay?.checked !== false,
   };
   config.video.aspect = els.aspectMode.value;
+  config.video.interlace = Object.hasOwn(INTERLACE_MODES, els.interlaceMode?.value) ? els.interlaceMode.value : 'edi';
   config.video.smoothUpscale = els.smoothUpscale.checked;
+  config.video.chromaFilter = els.chromaFilter ? els.chromaFilter.checked : false;
   config.video.scanlines = els.scanlines.checked;
   config.video.showFps = els.showFps.checked;
   config.controllerType = els.controllerType?.value === 'mouse' ? 'mouse' : 'gamepad';
@@ -1676,7 +1815,7 @@ function wireEvents() {
     loadingMedia = false;
   }));
 
-  for (const el of [els.enable3D, els.biosPatchShortIntro, els.biosPatchEnglish, els.biosPatchAutoLaunch, els.adpcmBuggyMode, els.adpcmSuppressClicks, els.cdSpeed, els.aspectMode, els.smoothUpscale, els.scanlines, els.showFps, els.controllerType, els.stateSlot, els.touchOpacity].filter(Boolean)) {
+  for (const el of [els.enable3D, els.biosPatchShortIntro, els.biosPatchEnglish, els.biosPatchAutoLaunch, els.adpcmBuggyMode, els.adpcmSuppressClicks, els.cdSpeed, els.seekAudioDelay, els.aspectMode, els.interlaceMode, els.chromaFilter, els.smoothUpscale, els.scanlines, els.showFps, els.controllerType, els.stateSlot, els.touchOpacity].filter(Boolean)) {
     el.addEventListener('change', applyRuntimeOptions);
   }
 
